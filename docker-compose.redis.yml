@@ -9,6 +9,10 @@ services:
       --appendonly yes
       --appendfsync everysec
       --loglevel warning
+      --maxmemory 200mb
+      --maxmemory-policy allkeys-lru
+      --timeout 300
+      --tcp-keepalive 60
 
     volumes:
       - redis_data:/data

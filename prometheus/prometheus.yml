@@ -90,6 +90,32 @@ scrape_configs:
       - targets:
           - "localhost:9090"
 
+  # ── API /ready (deep infrastructure readiness) ─────────────────────────────
+  # Scrapes /ready directly from both API containers on the internal Docker
+  # network — no nginx proxy, no auth required.
+  # Grafana: up{job="api-ready"} == 1 means the container is fully initialised
+  #          (Redis OK, Supabase OK, BullMQ OK, workers started).
+  # NOTE: Only the active container will return 200; the stopped slot returns
+  # a connection error (marked DOWN). This is expected — same as api-blue/green.
+  - job_name: "api-ready"
+    metrics_path: /ready
+    scrape_interval: 30s
+    static_configs:
+      - targets:
+          - "api-blue:3000"
+        labels:
+          app: "fieldtrack"
+          component: "backend"
+          service: "fieldtrack-api"
+          slot: "blue"
+      - targets:
+          - "api-green:3000"
+        labels:
+          app: "fieldtrack"
+          component: "backend"
+          service: "fieldtrack-api"
+          slot: "green"
+
   # ── Blackbox: routed API liveness + TLS certificate monitoring ──────────────
   # probe_success{job="fieldtrack-route-health"} → used by RouteHealthCheckFailing alert.
   # probe_ssl_earliest_cert_expiry → used by TLSCertExpiringSoon/TLSCertExpired alerts.
