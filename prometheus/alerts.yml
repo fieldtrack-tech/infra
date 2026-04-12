@@ -111,6 +111,39 @@ groups:
           4. Validate Redis and Supabase health via /ready and /system-health
           5. Trigger rollback if regression is tied to latest deploy
 
+  - alert: ApiKeyErrorsHigh
+    expr: increase(api_key_errors_total[5m]) > 20
+    for: 2m
+    labels:
+      severity: warning
+    annotations:
+      summary: "API key error volume is elevated"
+      description: "More than 20 API key requests failed in the last 5 minutes"
+      runbook_url: "https://github.com/fieldtrack/fieldtrack/blob/main/docs/OBSERVABILITY_ARCHITECTURE.md"
+      runbook: |
+        Cause: revoked keys still in use, scope misconfiguration, or abusive clients.
+        Actions:
+          1. Inspect API logs filtered by apiKeyId and route
+          2. Check recent key revocations and scope changes in admin UI
+          3. Confirm client integrations are using currently active keys
+          4. Verify rate-limiting and firewall rules for abusive callers
+
+  - alert: ApiKeyTrafficSpike
+    expr: increase(api_key_requests_total[5m]) > 5000
+    for: 2m
+    labels:
+      severity: warning
+    annotations:
+      summary: "API key traffic spike detected"
+      description: "API key request volume exceeded 5000 requests in 5 minutes"
+      runbook_url: "https://github.com/fieldtrack/fieldtrack/blob/main/docs/OBSERVABILITY_ARCHITECTURE.md"
+      runbook: |
+        Cause: integration traffic burst or potential abuse.
+        Actions:
+          1. Review top routes by api_key_requests_total in Grafana
+          2. Correlate with rate-limit hits and upstream client deployments
+          3. Apply temporary per-key revocation/throttling if abuse is confirmed
+
 # ---------------------------------------------------------
 # WORKER ALERTS
 # ---------------------------------------------------------
