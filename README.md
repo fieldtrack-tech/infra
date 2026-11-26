@@ -2,6 +2,10 @@
 
 Infrastructure layer for FieldTrack — manages the reverse proxy, cache, and observability stack on the production VPS. Fully independent of the API repository.
 
+Source audit: 2026-11-24. Infrastructure ownership is separate, but API and
+infra deployment tools both write the same nginx live config; runtime behavior
+is not fully independent. No VPS operations were performed during this audit.
+
 ---
 
 ## Overview
@@ -19,7 +23,9 @@ This repository owns everything the API needs to run, but does not own itself:
 | **Promtail** | Log shipping agent | ❌ |
 | **node-exporter** | Host-level metrics | ❌ |
 
-The monitoring stack is **optional** — stopping or removing it has zero effect on API traffic or deployments.
+Monitoring is operationally optional and its sync script does not manage API
+containers. The services share the host/network, so resource pressure and an
+infra workflow that also recreates nginx can still affect traffic.
 
 ---
 
@@ -62,7 +68,12 @@ All containers — nginx, Redis, monitoring, and the API's `api-blue`/`api-green
 
 ### Blue-green routing
 
-nginx uses a variable-based proxy (`$api_backend`) resolved at request time via Docker's embedded DNS (`127.0.0.11`). The active slot (`blue` or `green`) is rendered into the nginx config by `scripts/nginx-sync.sh`. The API repo writes the current active slot to `/var/lib/fieldtrack/active-slot` after each deploy; `nginx-sync.sh` reads it for subsequent infra reloads.
+nginx uses a variable-based proxy (`$api_backend`) and Docker DNS (`127.0.0.11`).
+Infra sync does **not** read/write the API active-slot file: selection order is
+`API_BACKEND_CONTAINER`, existing live-config container, then green/blue
+auto-discovery. An unhealthy selected backend falls back to maintenance, not a
+guaranteed search for the alternate healthy slot. API deploy records slot state
+separately and renders the same live config. See `docs/CONTRACT.md` for the boundary.
 
 ---
 
@@ -113,14 +124,15 @@ docker exec redis redis-cli ping
 docker run --rm --network api_network redis:7-alpine redis-cli -h redis ping
 
 # nginx must be alive even before the API exists
-curl -kfsS -H "Host: <API_HOSTNAME>" https://127.0.0.1/health
+curl -kfsS --resolve "${API_HOSTNAME}:443:127.0.0.1" "https://${API_HOSTNAME}/infra/health"
 
 # Before the first API deploy, maintenance mode is expected
-curl -ksS -o /dev/null -w "%{http_code}\n" -H "Host: <API_HOSTNAME>" https://127.0.0.1/
+curl -ksS --resolve "${API_HOSTNAME}:443:127.0.0.1" -o /dev/null -w "%{http_code}\n" "https://${API_HOSTNAME}/"
 
-# After the first healthy API deploy, both routed checks should succeed
-curl -kfsS -H "Host: <API_HOSTNAME>" https://127.0.0.1/health
-curl -kfsS -H "Host: <API_HOSTNAME>" https://127.0.0.1/ready
+# After the first healthy API deploy, routed liveness should succeed
+curl -kfsS --resolve "${API_HOSTNAME}:443:127.0.0.1" "https://${API_HOSTNAME}/health"
+# /ready is informational; check network allowlist if this returns 403
+curl -ksS --resolve "${API_HOSTNAME}:443:127.0.0.1" "https://${API_HOSTNAME}/ready"
 ```
 
 ---
@@ -141,7 +153,8 @@ The system has two distinct health endpoints:
   - **Maintenance mode**: Returns 503 (no healthy backend available)
   - Used for monitoring, CI/CD, and load balancer health checks
 
-See [Health Endpoints Documentation](docs/HEALTH_ENDPOINTS.md) for details.
+See [Infra Contract](docs/CONTRACT.md) for health/routing details. The former
+`docs/HEALTH_ENDPOINTS.md` document is not present in this repository.
 
 ### nginx
 
@@ -156,10 +169,11 @@ bash scripts/nginx-sync.sh
 
 nginx reads its runtime config from `nginx/live/api.conf` (rendered by `nginx-sync.sh` from the `nginx/api.conf` template). The `nginx/live/` and `nginx/backup/` directories are not committed — they are runtime artifacts managed by the script.
 
-Advanced options for `nginx-sync.sh`:
-
-- `FIELDTRACK_HEAL_SLOT_ON_FALLBACK=true` lets infra self-heal the durable slot file if the requested slot is unhealthy but the alternate slot is healthy. Leave this unset if you want the API repo to remain the only writer.
-- `EXPECTED_DEPLOY_SHA=<sha>` lets infra reject a healthy-but-wrong container version when the API images expose either `org.opencontainers.image.revision` or `com.fieldtrack.deploy-sha`.
+Current options: `API_BACKEND_CONTAINER=<name>` selects the backend;
+`EXPECTED_DEPLOY_SHA=<sha>` checks image labels. Sync validates and applies a
+candidate configuration by recreating nginx. The periodic watchdog sets
+`NGINX_WATCHDOG=true` and skips recreation and backup when the rendered config
+matches the current config and the routed and nginx health checks pass.
 
 ### Redis
 
@@ -169,6 +183,12 @@ docker compose -f docker-compose.redis.yml up -d
 ```
 
 Data is persisted to the `redis_data` Docker volume. The API connects to `redis:6379` via `api_network`.
+
+Redis uses a 200 MB maxmemory budget with `noeviction` to preserve BullMQ keys,
+and a 512 MB container limit to leave memory for AOF rewrites. The optional
+monitoring stack raises `RedisQueueMemoryHigh` after 5 minutes above 80% of the
+Redis budget. Redis rejects new writes at maxmemory. Check queue throughput and
+cache pressure when the alert fires.
 
 ### Monitoring (optional)
 
@@ -181,7 +201,17 @@ $EDITOR .env.monitoring
 bash scripts/monitoring-sync.sh
 ```
 
-Grafana is accessible at `https://<API_HOSTNAME>/monitor/` (restricted to Cloudflare IPs and localhost by nginx). The Alertmanager config template at `alertmanager/alertmanager.yml` is rendered by `scripts/render-alertmanager.sh` before each deploy.
+Grafana is configured with root URL `https://<API_HOSTNAME>/monitor/`, but the
+current nginx template has no Grafana proxy location, so this URL is not wired
+up. Only its Prometheus datasource is provisioned. Tempo configuration exists
+without a compose service; the API's default OTLP destination needs separate
+provisioning. The Alertmanager template is rendered before monitoring startup.
+
+The `api-ready` job uses blackbox to check the HTTP status of each slot's JSON
+`/ready` response on the Docker network. `probe_success` measures readiness.
+Deployment and readiness alerts tolerate an idle slot and fire when both slots
+fail or their series are absent. Per-organization snapshot freshness is shown
+in the authenticated admin dashboard.
 
 ---
 
@@ -220,7 +250,7 @@ All scripts validate they're running from `/opt/infra` on production and log war
 
 ### Self-Healing Features
 
-The infra system is designed to be fully self-healing:
+The scripts implement recovery attempts, not a fully verified self-healing guarantee:
 
 - **Idempotent operations**: All scripts can be run multiple times safely
 - **State initialization**: Missing state files are automatically created
@@ -230,6 +260,10 @@ The infra system is designed to be fully self-healing:
 - **502 prevention**: Maintenance mode is validated to never proxy to backends
 - **Bootstrap on deploy**: CI runs bootstrap before every deployment to ensure system state
 
+The deployed watchdog runs sync once per minute. Changed or unhealthy routing
+still follows the normal apply and rollback path. API and infra concurrency
+groups and locks are independent.
+
 ---
 
 ## CI/CD
@@ -237,12 +271,15 @@ The infra system is designed to be fully self-healing:
 The `.github/workflows/infra-deploy.yml` workflow runs on every push to `main`:
 
 1. **validate** — yamllint, compose config validation, shellcheck
-2. **deploy** — SSHes into VPS, pulls latest, runs `monitoring-sync.sh` and `nginx-sync.sh`
+2. **smoke-core** — exercises Redis/network and nginx maintenance/active transitions
+3. **deploy** — on push to main, syncs VPS checkout, bootstraps core, installs a
+   once-per-minute nginx watchdog, attempts monitoring sync and applies nginx;
+   monitoring failure warns and continues with core convergence
 
 **What the workflow does NOT do:**
 - No API deployment
-- No rollback logic
-- No dependency on the API repo
+- No API image rollback; nginx sync does restore its previous config on failure
+- No API checkout dependency, but shared network/names/live config remain an operational contract
 
 Required GitHub Actions secrets:
 
@@ -259,7 +296,10 @@ CI mirrors the core production lifecycle closely, but it is not a substitute for
 
 ## Network Isolation
 
-Stopping or restarting any monitoring container does not interrupt API traffic. The monitoring stack only reads from the API (scraping `/metrics`) — it writes nothing back. nginx and Redis are independent services in separate compose files and separate Docker containers.
+The monitoring-only sync does not restart API/nginx/Redis containers. The full
+infra deployment also runs nginx sync, which recreates the proxy. Shared host
+resources and network mean monitoring is not an absolute failure-isolation boundary.
+nginx and Redis use separate compose files; verify actual traffic/resource state.
 
 To verify isolation:
 
@@ -270,3 +310,12 @@ docker compose -f docker-compose.monitoring.yml down
 # Confirm nginx is still serving traffic
 curl -sf https://<API_HOSTNAME>/health
 ```
+
+## Audit validation boundaries
+
+`docker compose config --quiet --no-interpolate` passed for nginx, Redis and
+monitoring compose files. Docker daemon was unavailable in the local Windows
+environment; nginx runtime, promtool/amtool, shellcheck-on-Linux, image
+vulnerabilities, host failover and live certificates were not verified. Do not
+run deployment/bootstrap scripts as read-only checks: they can recreate services
+or reset the VPS checkout. Keep generated secret-bearing configs uncommitted.

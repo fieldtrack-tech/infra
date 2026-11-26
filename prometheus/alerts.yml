@@ -348,6 +348,18 @@ groups:
           4. Review host memory pressure and Docker daemon events for restart cause
           5. Confirm AOF persistence loaded cleanly after restart
 
+  - alert: RedisQueueMemoryHigh
+    expr: redis_memory_used_bytes{job="redis"} / (redis_memory_max_bytes{job="redis"} > 0) > 0.8
+    for: 5m
+    labels:
+      severity: warning
+    annotations:
+      summary: "Redis is approaching its queue memory limit"
+      description: "Redis has used over 80% of maxmemory for 5 minutes. At the limit it rejects new writes to preserve existing queue state."
+      runbook: |
+        Check Redis INFO memory, queue depth and oldest waiting jobs.
+        Restore worker throughput and reduce cache pressure. Increase maxmemory and the container limit together if saturation persists.
+
   - alert: RedisCommandLatencyHigh
     expr: |
       sum by (service) (rate(redis_commands_duration_seconds_total{service="redis"}[5m]))
@@ -371,13 +383,13 @@ groups:
           5. If the issue started after a deploy, inspect recent Redis-related code changes
 
   - alert: DeploymentFailure
-    expr: sum by (service) (up{service="fieldtrack-api"} == 1) < 1
+    expr: (max(up{job=~"api-blue|api-green"}) or vector(0)) == 0
     for: 2m
     labels:
       severity: critical
     annotations:
       summary: "No backend slot is up"
-      description: "No API slot has been up for more than 2 minutes. Check deployment logs and container status."
+      description: "No backend metrics target has been reachable for 2 minutes. Check API containers and metrics credentials."
       runbook_url: "https://github.com/fieldtrack/fieldtrack/blob/main/docs/ROLLBACK_QUICKREF.md"
       runbook: |
         Cause: Container OOM, crash loop, failed deployment, or host issue.
@@ -389,8 +401,17 @@ groups:
           5. Rollback if bad deploy: see docs/ROLLBACK_QUICKREF.md
           6. Check host memory/disk: node_memory and node_filesystem alerts
 
+  - alert: ApiReadinessFailing
+    expr: (max(probe_success{job="api-ready"}) or vector(0)) == 0
+    for: 3m
+    labels:
+      severity: critical
+    annotations:
+      summary: "No API slot passes readiness"
+      description: "No internal /ready probe has succeeded for 3 minutes. Check the API readiness response and blackbox exporter."
+
   - alert: RouteHealthCheckFailing
-    expr: probe_success{job="fieldtrack-route-health"} == 0
+    expr: probe_success{job="fieldtrack-route-health"} == 0 or absent(probe_success{job="fieldtrack-route-health"})
     for: 3m
     labels:
       severity: critical

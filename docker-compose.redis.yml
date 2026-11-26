@@ -10,7 +10,7 @@ services:
       --appendfsync everysec
       --loglevel warning
       --maxmemory 200mb
-      --maxmemory-policy allkeys-lru
+      --maxmemory-policy noeviction
       --timeout 300
       --tcp-keepalive 60
 
@@ -23,7 +23,8 @@ services:
     deploy:
       resources:
         limits:
-          memory: 256m
+          # Allow headroom for allocator overhead and AOF rewrite copy-on-write.
+          memory: 512m
 
     logging:
       driver: json-file

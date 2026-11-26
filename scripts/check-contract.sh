@@ -185,11 +185,11 @@ fi
 # 7) Contract docs
 log_info "Checking contract documentation..."
 assert_file_exists "docs/CONTRACT.md"
-assert_contains "docs/CONTRACT.md" "Network: api_network"
-assert_contains "docs/CONTRACT.md" "Containers: api-blue, api-green, redis, nginx"
-assert_contains "docs/CONTRACT.md" "Routing: health-based (api-blue, api-green)"
-assert_contains "docs/CONTRACT.md" "nginx config: api.conf"
-assert_contains "docs/CONTRACT.md" "Redis: redis:6379"
+assert_contains "docs/CONTRACT.md" 'External Docker bridge `api_network`'
+assert_contains "docs/CONTRACT.md" '`nginx`, `redis`; API repo owns `api-blue` / `api-green`'
+assert_contains "docs/CONTRACT.md" 'It probes the selected backend for health'
+assert_contains "docs/CONTRACT.md" '`nginx/live/api.conf`'
+assert_contains "docs/CONTRACT.md" '`redis:6379`'
 log_ok "Contract documentation present and references required elements"
 
 log_ok "Infra contract checks passed"

@@ -92,6 +92,7 @@ jobs:
             docker-compose.monitoring.yml \
             prometheus/prometheus.yml \
             prometheus/alerts.yml \
+            prometheus/availability.test.yml \
             alertmanager/alertmanager.yml \
             loki/loki-config.yaml \
             promtail/promtail.yml \
@@ -111,6 +112,8 @@ jobs:
             check config prometheus/prometheus.rendered.yml
           docker run --rm -v "${PWD}:/workspace" -w /workspace --entrypoint promtool prom/prometheus:v2.52.0 \
             check rules prometheus/alerts.yml
+          docker run --rm -v "${PWD}:/workspace" -w /workspace --entrypoint promtool prom/prometheus:v2.52.0 \
+            test rules prometheus/availability.test.yml
           docker run --rm -v "${PWD}:/workspace" -w /workspace --entrypoint amtool prom/alertmanager:v0.27.0 \
             check-config alertmanager/alertmanager.rendered.yml
 
@@ -174,6 +177,9 @@ jobs:
 
       - name: Verify Redis readiness
         run: docker exec redis redis-cli ping | grep -q '^PONG$'
+
+      - name: Verify Redis preserves queue keys under memory pressure
+        run: docker exec redis redis-cli --raw CONFIG GET maxmemory-policy | grep -qx 'noeviction'
 
       - name: Verify Redis reachable on api_network
         run: docker run --rm --network api_network redis:7-alpine redis-cli -h redis ping | grep -q '^PONG$'
@@ -250,6 +256,13 @@ jobs:
           _body="$(curl_https_body "https://${API_HOSTNAME}/")"
           printf '%s' "${_body}" | grep -q 'mock-api' || { echo "ERROR: / did not return mock-api. Body: ${_body}"; exit 1; }
 
+      - name: Verify watchdog leaves healthy nginx running
+        run: |
+          before="$(docker inspect --format '{{.Id}} {{.State.StartedAt}}' nginx)"
+          NGINX_WATCHDOG=true bash scripts/nginx-sync.sh
+          after="$(docker inspect --format '{{.Id}} {{.State.StartedAt}}' nginx)"
+          [ "${before}" = "${after}" ]
+
       - name: Verify api-green resolves on api_network
         run: |
           docker run --rm --network api_network --entrypoint sh nginx:1.25-alpine -eu -c \
@@ -267,7 +280,7 @@ jobs:
 
           echo "=== Running nginx-sync ==="
           set +e
-          bash scripts/nginx-sync.sh
+          NGINX_WATCHDOG=true bash scripts/nginx-sync.sh
           EXIT_CODE=$?
           echo "=== nginx-sync EXIT CODE: ${EXIT_CODE} ==="
 
@@ -401,7 +414,7 @@ jobs:
               exit 1
             fi
             WATCHDOG_TAG="fieldtrack-nginx-watchdog"
-            CRON_LINE="* * * * * LOG_DIR='/var/log/fieldtrack' STATE_DIR='/var/lib/fieldtrack' bash -lc 'cd /opt/infra && set -a && . ./.env.monitoring && set +a && bash scripts/nginx-sync.sh' >> /opt/infra/nginx-sync-watchdog.log 2>&1 # ${WATCHDOG_TAG}"
+            CRON_LINE="* * * * * LOG_DIR='/var/log/fieldtrack' STATE_DIR='/var/lib/fieldtrack' bash -lc 'cd /opt/infra && set -a && . ./.env.monitoring && set +a && NGINX_WATCHDOG=true bash scripts/nginx-sync.sh' >> /opt/infra/nginx-sync-watchdog.log 2>&1 # ${WATCHDOG_TAG}"
             (
               crontab -l 2>/dev/null | grep -Fv "${WATCHDOG_TAG}" || true
               printf '%s\n' "${CRON_LINE}"

@@ -24,6 +24,7 @@
 # Optional environment:
 #   API_BACKEND_CONTAINER   Docker container name on api_network (default: auto-discovers api-green then api-blue)
 #   EXPECTED_DEPLOY_SHA     When set, backend image labels must match
+#   NGINX_WATCHDOG          When true, skip applying an unchanged healthy config
 # =============================================================================
 set -euo pipefail
 
@@ -459,6 +460,22 @@ if [ ! -s "${TEMP_CONF_DIR}/api.conf" ]; then
   log_error "CRITICAL: Rendered config is empty (render failed or template missing)"
   log_error "Template: ${TARGET_TEMPLATE}"
   exit 1
+fi
+
+# The periodic watchdog should preserve active HTTP requests and event streams.
+# Explicit deployments still reapply config and any Compose or certificate changes.
+if [ "${NGINX_WATCHDOG:-false}" = "true" ] &&
+  backend_running nginx && probe_nginx_liveness &&
+  cmp -s "${TEMP_CONF_DIR}/api.conf" "${OUTPUT_FILE}"; then
+  if { [ "${ROUTING_MODE}" = "active" ] && probe_route_through_nginx; } ||
+    { [ "${ROUTING_MODE}" = "maintenance" ] &&
+      [ "$(curl_https_code "https://${API_HOSTNAME}/health")" = "503" ] &&
+      [[ "$(curl_https_body "https://${API_HOSTNAME}/health")" == *maintenance* ]]; }; then
+    log_ok "Running nginx already serves the expected ${ROUTING_MODE} config"
+    echo "[nginx-sync] FINAL MODE: ${ROUTING_MODE}"
+    echo "[nginx-sync] SUCCESS: valid state"
+    exit 0
+  fi
 fi
 
 # CRITICAL: Validate config matches expected mode

@@ -1,0 +1,53 @@
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: One healthy slot is enough and blackbox scrapes cannot mask a deployment outage
+    interval: 1m
+    input_series:
+      - series: 'up{job="api-blue",service="fieldtrack-api"}'
+        values: '1 1 1 0 0 0 0'
+      - series: 'up{job="api-green",service="fieldtrack-api"}'
+        values: '0x6'
+      - series: 'up{job="api-ready",service="fieldtrack-api"}'
+        values: '1x6'
+      - series: 'probe_success{job="api-ready",slot="blue"}'
+        values: '1 1 1 0 0 0 0'
+      - series: 'probe_success{job="api-ready",slot="green"}'
+        values: '0x6'
+      - series: 'probe_success{job="fieldtrack-route-health"}'
+        values: '1x6'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"DeploymentFailure|ApiReadinessFailing",alertstate="firing"}'
+        eval_time: 2m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"DeploymentFailure|ApiReadinessFailing",alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="DeploymentFailure",alertstate="firing",severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"DeploymentFailure|ApiReadinessFailing|RouteHealthCheckFailing",alertstate="firing"}'
+        eval_time: 6m
+        exp_samples:
+          - labels: 'ALERTS{alertname="DeploymentFailure",alertstate="firing",severity="critical"}'
+            value: 1
+          - labels: 'ALERTS{alertname="ApiReadinessFailing",alertstate="firing",severity="critical"}'
+            value: 1
+
+  - name: Missing targets and probe metrics trigger availability alerts
+    interval: 1m
+    input_series:
+      - series: 'up{job="api-ready",service="fieldtrack-api"}'
+        values: '1x3'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"DeploymentFailure|ApiReadinessFailing|RouteHealthCheckFailing",alertstate="firing"}'
+        eval_time: 3m
+        exp_samples:
+          - labels: 'ALERTS{alertname="DeploymentFailure",alertstate="firing",severity="critical"}'
+            value: 1
+          - labels: 'ALERTS{alertname="ApiReadinessFailing",alertstate="firing",severity="critical"}'
+            value: 1
+          - labels: 'ALERTS{alertname="RouteHealthCheckFailing",alertstate="firing",job="fieldtrack-route-health",severity="critical"}'
+            value: 1
